@@ -20,7 +20,7 @@
 
 id = "chengongliang/market-watch"
 name = "Market Watch"
-version = "2.2.1"
+version = "2.3.0"
 plugin_api = 29
 author = "chengongliang"
 license = "MIT"
@@ -37,6 +37,41 @@ type = "select"
 label_key = "settings.data_source"
 description_key = "settings.data_source_desc"
 default = "huobi"
+
+  [[setting.options]]
+  value = "huobi"
+  label_key = "data_source.huobi"
+
+  [[setting.options]]
+  value = "binance"
+  label_key = "data_source.binance"
+
+  [[setting.options]]
+  value = "okx"
+  label_key = "data_source.okx"
+
+  [[setting.options]]
+  value = "coingecko"
+  label_key = "data_source.coingecko"
+
+[[setting]]
+key = "auto_failover"
+type = "bool"
+default = true
+label_key = "settings.auto_failover"
+description_key = "settings.auto_failover_desc"
+
+[[setting]]
+key = "backup_data_source"
+type = "select"
+default = "auto"
+label_key = "settings.backup_data_source"
+description_key = "settings.backup_data_source_desc"
+visible_when = { key = "auto_failover", values = ["true"] }
+
+  [[setting.options]]
+  value = "auto"
+  label_key = "data_source.auto"
 
   [[setting.options]]
   value = "huobi"

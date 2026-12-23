@@ -138,10 +138,17 @@ local function render()
 
   -- TooltipRow rows (a bare string list is not valid here): the asset names the
   -- first row, then its price and change.
-  set_tooltip({
+  local rows = {
     { key = symbol, value = price_text },
     { key = noctalia.tr("panel.change"), value = change_text },
-  })
+  }
+  if config and config.using_fallback then
+    table.insert(rows, {
+      key = noctalia.tr("panel.data_from"),
+      value = noctalia.tr("panel.fallback_short", { source = noctalia.tr("data_source." .. tostring(config.source)) }),
+    })
+  end
+  set_tooltip(rows)
 end
 
 -- ── Service watchdog ────────────────────────────────────────────────────────
@@ -273,6 +280,8 @@ local function display_signature()
   local quote = quotes[id]
   local quote_status = statuses[id]
   local parts = {
+    tostring(config and config.source or ""),
+    tostring(config and config.using_fallback == true),
     tostring(health and health.error or ""),
     tostring(busy),
     tostring(watchdog_stalled),

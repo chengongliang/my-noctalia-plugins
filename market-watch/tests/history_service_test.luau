@@ -4,7 +4,7 @@ local dir = arg[0]:match("^(.*)[/\\][^/\\]*$") or "."
 local root = dir .. "/.."
 local fixture = dofile(dir .. "/fixtures/history.luau").huobi
 local clock = 1700001000000
-local config = { data_source = "huobi", market_type = "spot", proxy_url = "", refresh_interval = 60, red_rises = false }
+local config = { auto_failover = false, data_source = "huobi", market_type = "spot", proxy_url = "", refresh_interval = 60, red_rises = false }
 local state, watchers, jobs, writes = {}, {}, {}, {}
 local start_mode = "ok"
 local imported = nil

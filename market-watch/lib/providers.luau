@@ -795,4 +795,53 @@ function Providers.price_color(is_rising, red_rises, has_data, dark)
   return is_rising == true and rise or fall
 end
 
+function Providers.fallback_sources(primary, preferred, _market_type)
+  local result = {}
+  for _, source in ipairs({ "huobi", "binance", "okx", "coingecko" }) do
+    if source ~= primary then
+      table.insert(result, source == preferred and 1 or #result + 1, source)
+    end
+  end
+  return result
+end
+
+local function matches(message, patterns)
+  local text = string.lower(to_string(message))
+  for _, pattern in ipairs(patterns) do
+    if text:find(pattern) then return true end
+  end
+  return false
+end
+
+function Providers.classify_error(provider, response)
+  if type(response) ~= "table" then return nil end
+  local code = response.code
+  if provider == "huobi" and (response.status == "error" or response["err-code"] ~= nil) then
+    local message = to_string(response["err-code"]) .. " " .. to_string(response["err-msg"])
+    return matches(message, { "rate", "limit", "busy", "timeout", "internal", "gateway", "service",
+      "maintain", "blocked", "forbidden", "too%-many", "429", "403", "50[0234]" }) and "source" or "unavailable"
+  elseif provider == "binance" then
+    if type(code) == "number" and code < 0 then
+      return code == -1121 and "unavailable" or "source"
+    end
+    if matches(response.msg, { "restricted location", "service unavailable" }) then return "source" end
+  elseif provider == "okx" and code ~= nil and to_string(code) ~= "0" then
+    if to_string(code):match("^51%d%d%d$") then return "unavailable" end
+    return (to_string(code):match("^50%d%d%d$") or matches(response.msg, { "rate", "limit", "busy", "timeout", "system" }))
+      and "source" or "unavailable"
+  elseif provider == "coingecko" then
+    local status = response.status
+    if type(status) == "table" and status.error_code ~= nil then
+      local number = to_number(status.error_code) or 0
+      return (number == 429 or number == 403 or number >= 500
+        or matches(status.error_message, { "rate", "limit", "timeout", "unavailable" })) and "source" or "unavailable"
+    end
+    if response.error ~= nil then
+      return matches(response.error, { "rate", "limit", "throttle", "timeout", "unavailable",
+        "forbidden", "429", "50[0234]" }) and "source" or "unavailable"
+    end
+  end
+  return nil
+end
+
 return Providers

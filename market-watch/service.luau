@@ -136,7 +136,7 @@ local function read_static()
   if not store.includes(store.VALID_MARKET_TYPES, market_type) then
     market_type = "spot"
   end
-  market_type = store.effective_market_type(source, market_type)
+  local backup = noctalia.getConfig("backup_data_source")
 
   local proxy_url = noctalia.getConfig("proxy_url")
   if type(proxy_url) ~= "string" then
@@ -157,7 +157,10 @@ local function read_static()
 
   return {
     source = source,
-    market_type = market_type,
+    raw_market_type = market_type,
+    market_type = store.effective_market_type(source, market_type),
+    auto_failover = noctalia.getConfig("auto_failover") ~= false,
+    backup_data_source = store.includes(store.VALID_SOURCES, backup) and backup or "auto",
     proxy_url = proxy_url,
     refresh_interval = refresh_interval,
     red_rises = red_rises,
@@ -183,7 +186,7 @@ local history_revision = 0
 local status = {}
 local queue = {}
 local queued = {}
-local in_flight = {} -- instrument id -> generation of the request in flight
+local in_flight = {} -- instrument id -> unique request token
 local in_flight_at = {} -- instrument id -> nowMs() when that request started
 local pumping = false
 local generation = 0
@@ -248,11 +251,67 @@ local function copy_price_alerts()
   return out
 end
 
+local FAILOVER_COOLDOWN_MS, PRIMARY_PROBE_INTERVAL_MS = 120000, 120000
+local active_source, active_market_type, fallback_reason = static.source, static.market_type, ""
+local active_instruments, coingecko_id_cache, pending_backup_cg = {}, {}, {}
+local backup_cg_in_flight = false
+local source_has_succeeded, source_consecutive_failures, source_failed_ids = false, 0, {}
+local source_failed_at, fallback_cycle_cooldown_until = {}, 0
+local primary_probe_in_flight, primary_probe_generation, primary_probe_started_at = false, 0, 0
+local next_primary_probe_at, primary_probe_offset = 0, 0
+local fetch_quote
+-- A bare CoinGecko watch may lose /search before it ever gets a coin ID.
+-- Keep its existing key until normal canonicalization can run on a later load.
+local temporary_watches = {}
+
+local function temporary_watch(ref, base)
+  local item = providers.create_instrument("", "spot", base, base, "", base, "USD", "constructed", "")
+  item.id = ref
+  temporary_watches[ref] = item
+  return item
+end
+
+local function available(instrument)
+  if active_source ~= static.source then instrument = active_instruments[instrument.id] end
+  return instrument == nil or instrument.status ~= "unresolved"
+end
+
+local function fetch_instrument_for(canonical, source, market)
+  if source == canonical.provider and market == canonical.market_type then
+    if source == static.source then return canonical end
+    -- Search can return an exchange ID while the CoinGecko primary is down.
+    active_instruments[canonical.id] = active_instruments[canonical.id] or copy_map(canonical)
+    return active_instruments[canonical.id]
+  end
+  local id = canonical.id
+  if source == active_source and active_instruments[id] then return active_instruments[id] end
+  local base = providers.normalize_symbol(canonical.base)
+  local target
+  if source == "coingecko" then
+    target = coingecko_id_cache[base]
+    if not target then
+      pending_backup_cg[id] = canonical
+      return nil
+    end
+    target = copy_map(target)
+  else
+    target = providers.construct_instrument(source, market, base, canonical.name)
+  end
+  if source == active_source then active_instruments[id] = target end
+  return target
+end
+
 local function public_config()
   local rapid = runtime.rapid_alert
   return {
-    source = static.source,
-    market_type = static.market_type,
+    source = active_source,
+    market_type = active_market_type,
+    primary_source = static.source,
+    primary_market_type = static.market_type,
+    auto_failover = static.auto_failover,
+    backup_data_source = static.backup_data_source,
+    using_fallback = active_source ~= static.source,
+    fallback_reason = fallback_reason,
     proxy_url = static.proxy_url,
     refresh_interval = static.refresh_interval,
     red_rises = static.red_rises,
@@ -370,7 +429,7 @@ local function instrument_for(reference)
   if text == "" then
     return nil
   end
-  local cached = instruments[text]
+  local cached = instruments[text] or temporary_watches[text]
   if cached ~= nil then
     return cached
   end
@@ -399,6 +458,7 @@ local function instrument_for(reference)
   end
 
   if static.source == "coingecko" then
+    if active_source ~= static.source then return temporary_watch(text, base) end
     -- "btc" is not a coin id: the /search endpoint has to answer this one.
     queue_resolution(text)
     return nil
@@ -412,7 +472,7 @@ local function mark_unavailable(instrument)
     return
   end
   instrument.status = "unresolved"
-  register_instrument(instrument)
+  if not temporary_watches[instrument.id] then register_instrument(instrument) end
   set_quote_failure(instrument, "unavailable", noctalia.tr("settings.unavailable"))
 end
 
@@ -478,7 +538,7 @@ local function carousel_is_usable(reference)
   if instrument == nil then
     return pending_resolutions[reference] == true
   end
-  return instrument.status ~= "unresolved"
+  return available(instrument)
 end
 
 -- Follows the rotation from the stored cursor, skipping entries the provider does not
@@ -586,7 +646,7 @@ bar_info = function()
     id = instrument.id,
     symbol = instrument.display_symbol,
     name = instrument.name,
-    available = instrument.status ~= "unresolved",
+    available = available(instrument),
   }
 end
 
@@ -611,7 +671,7 @@ watch_rows = function()
         id = instrument.id,
         symbol = instrument.display_symbol,
         name = instrument.name,
-        available = instrument.status ~= "unresolved",
+        available = available(instrument),
       }
     end
   end
@@ -721,7 +781,7 @@ local function history_failure(id, timeframe, code)
   local key = history.state_key(id, timeframe)
   local previous = history_cache[key] or {}
   local state = copy_map(previous)
-  state.id, state.source, state.market_type = id, static.source, static.market_type
+  state.id, state.source, state.market_type = id, active_source, active_market_type
   state.epoch, state.timeframe = history_epoch, timeframe
   state.points = previous.points or {}
   state.updated_at = previous.updated_at or 0
@@ -737,9 +797,7 @@ local function current_history_instrument(id)
   for _, row in ipairs(watch_rows()) do
     if row.id == id and not row.pending then
       local instrument = instrument_for(id)
-      if instrument ~= nil and instrument.provider == static.source and instrument.market_type == static.market_type then
-        return instrument
-      end
+      if instrument then return fetch_instrument_for(instrument, active_source, active_market_type) end
     end
   end
   return nil
@@ -792,7 +850,7 @@ local function request_history(id, timeframe)
     history_failure(id, timeframe, "busy")
     return
   end
-  local source, market_type = static.source, static.market_type
+  local source, market_type = active_source, active_market_type
   local url = providers.history_url(source, market_type, instrument, timeframe)
   if url == "" then
     history_failure(id, timeframe, "unavailable")
@@ -917,8 +975,8 @@ verify_instrument = function(instrument, callback)
       return
     end
     local decoded = decode_body(body)
-    if decoded == nil then
-      callback(true, "unreadable")
+    if decoded == nil or providers.classify_error(instrument.provider, decoded) == "source" then
+      callback(true, "unverified")
       return
     end
     local listed = providers.parse_verification(instrument.provider, instrument.market_type, decoded)
@@ -1048,9 +1106,17 @@ local function set_quote_success(instrument, parsed)
 
   -- The quote is the proof that the constructed symbol exists, so the cached
   -- metadata is upgraded from "constructed" to "online".
-  if instrument.status ~= "online" then
+  source_has_succeeded, source_consecutive_failures, source_failed_ids = true, 0, {}
+  source_failed_at[active_source] = nil
+  if active_source ~= static.source then
+    if active_instruments[instrument.id] ~= nil then
+      active_instruments[instrument.id].status = "online"
+    end
+  elseif instrument.status ~= "online" then
     instrument.status = "online"
-    register_instrument(instrument)
+    if not temporary_watches[instrument.id] then
+      register_instrument(instrument)
+    end
   end
 
   evaluate_price_alert_for_quote(instrument, quote)
@@ -1082,22 +1148,209 @@ set_quote_failure = function(instrument, code, message)
   noctalia.log("market-watch: quote failed " .. instrument.id .. " " .. code .. ": " .. tostring(message))
 end
 
+local function refresh_delay()
+  return math.max(static.refresh_interval * 1000, active_source == "coingecko" and 10000 or 1000)
+end
+
+local function reset_source(source, reason)
+  active_source = source
+  active_market_type = store.effective_market_type(source, static.raw_market_type)
+  fallback_reason = source == static.source and "" or (reason or "")
+  source_has_succeeded, source_consecutive_failures, source_failed_ids = false, 0, {}
+  active_instruments, pending_backup_cg, backup_cg_in_flight = {}, {}, false
+  pending_resolutions = {}
+  queue, queued, in_flight, in_flight_at = {}, {}, {}, {}
+  generation = generation + 1
+  search_cache = {}
+  primary_probe_in_flight = false
+  primary_probe_generation = primary_probe_generation + 1
+  next_primary_probe_at = source == static.source and 0 or noctalia.nowMs() + PRIMARY_PROBE_INTERVAL_MS
+  clear_history()
+end
+
+local function switch_active_source(source, reason, options)
+  noctalia.log("market-watch: " .. active_source .. " -> " .. source .. " " .. reason)
+  reset_source(source, reason)
+  for id, state in pairs(status) do
+    state.next_retry_at, state.failure_count = 0, 0
+    if quotes[id] then
+      state.status = "stale"
+    elseif state.error_code == "unavailable" then
+      status[id] = nil
+    end
+  end
+  cycle_armed, next_cycle_at = true, noctalia.nowMs() + refresh_delay()
+  publish()
+  if not (options and options.skip_refresh) then refresh_market_data(true) end
+end
+
+local function record_source_failure(id, code)
+  local now = noctalia.nowMs()
+  if not static.auto_failover or health.error_code ~= "" or #runtime.watch_list == 0
+    or now < fallback_cycle_cooldown_until then return end
+  local eligible, failed = 0, 0
+  if code ~= "unavailable" then
+    source_failed_ids[id] = true
+    source_consecutive_failures = source_consecutive_failures + 1
+  end
+  for _, ref in ipairs(runtime.watch_list) do
+    local item = instruments[ref] or temporary_watches[ref] or instrument_for(ref)
+    if not item or available(item) then
+      eligible = eligible + 1
+      if source_failed_ids[item and item.id or ref] then failed = failed + 1 end
+    end
+  end
+  if code == "unavailable" then
+    if active_source == static.source or source_has_succeeded or eligible > 0 then return end
+  else
+    local target = math.min(math.max(1, eligible), 3)
+    if failed < target or (source_has_succeeded and source_consecutive_failures < math.max(2, target)) then return end
+  end
+  source_failed_at[active_source] = now
+  local candidates = providers.fallback_sources(static.source, static.backup_data_source, static.raw_market_type)
+  if active_source ~= static.source then table.insert(candidates, 1, static.source) end
+  for _, source in ipairs(candidates) do
+    if source ~= active_source and (not source_failed_at[source] or now - source_failed_at[source] >= FAILOVER_COOLDOWN_MS) then
+      switch_active_source(source, code)
+      return
+    end
+  end
+  fallback_cycle_cooldown_until = now + FAILOVER_COOLDOWN_MS
+  if active_source ~= static.source then switch_active_source(static.source, "", { skip_refresh = true }) end
+end
+
+local function mark_unavailable_for_active(canonical, target)
+  if active_source == static.source then
+    mark_unavailable(canonical)
+    return
+  end
+  target.status = "unresolved"
+  active_instruments[canonical.id] = target
+  set_quote_failure(canonical, "unavailable", noctalia.tr("settings.unavailable"))
+  publish()
+  record_source_failure(canonical.id, "unavailable")
+end
+
+local function source_failure(canonical, code, message)
+  set_quote_failure(canonical, code, message or noctalia.tr("panel.bad_response"))
+  pending_quotes = true
+  record_source_failure(canonical.id, code)
+end
+
+local function coingecko_lookup(ok, body, base)
+  if not ok then return nil, "network-error" end
+  local decoded = decode_body(body)
+  if not decoded then return nil, "parse-error" end
+  if providers.classify_error("coingecko", decoded) == "source" then return nil, "provider-error" end
+  if type(decoded.coins) ~= "table" then return nil, "invalid-response" end
+  return providers.pick_coingecko_candidate(providers.parse_coingecko_candidates(decoded), base)
+end
+
+local function resolve_backup()
+  if backup_cg_in_flight then return end
+  local id, canonical = next(pending_backup_cg)
+  if not id then return end
+  local base = providers.normalize_symbol(canonical.base)
+  local gen = generation
+  backup_cg_in_flight = true
+  api_get(providers.coingecko_search_url(base), API_MAX_BYTES, function(ok, body)
+    if gen ~= generation then return end
+    pending_backup_cg[id], backup_cg_in_flight = nil, false
+    if not store.includes(runtime.watch_list, id) then return end
+    local pick, failure = coingecko_lookup(ok, body, base)
+    if failure then
+      source_failure(canonical, failure)
+      return
+    end
+    if not pick then
+      mark_unavailable_for_active(canonical, {})
+      return
+    end
+    coingecko_id_cache[base] = pick
+    active_instruments[id] = copy_map(pick)
+    fetch_quote(id, true)
+  end)
+end
+
+local function probe_primary(now)
+  if active_source == static.source or not static.auto_failover or health.error_code ~= "" then return end
+  if primary_probe_in_flight and now - primary_probe_started_at >= IN_FLIGHT_TIMEOUT_MS then
+    primary_probe_in_flight = false
+    primary_probe_generation = primary_probe_generation + 1
+  end
+  if primary_probe_in_flight or next_primary_probe_at == 0 or now < next_primary_probe_at then return end
+  next_primary_probe_at = now + PRIMARY_PROBE_INTERVAL_MS
+  local list, canonical = runtime.watch_list, nil
+  for step = 0, #list - 1 do
+    local index = (primary_probe_offset + step) % #list + 1
+    local item = instrument_for(list[index])
+    if item and (not canonical or item.status ~= "unresolved") then
+      canonical, primary_probe_offset = item, index - 1
+      if item.status ~= "unresolved" then break end
+    end
+  end
+  if not canonical then return end
+  primary_probe_generation = primary_probe_generation + 1
+  local gen = primary_probe_generation
+  primary_probe_in_flight, primary_probe_started_at = true, now
+  local function request(url, target)
+    api_get(url, target and QUOTE_MAX_BYTES or API_MAX_BYTES, function(ok, body)
+      if gen ~= primary_probe_generation or active_source == static.source then return end
+      primary_probe_in_flight = false
+      if not ok or not store.includes(runtime.watch_list, canonical.id) then return end
+      local handled, err = pcall(function()
+        local decoded = decode_body(body)
+        if not decoded then return end
+        local kind = providers.classify_error(static.source, decoded)
+        if kind == "unavailable" then primary_probe_offset = primary_probe_offset + 1 end
+        if kind then return end
+        if not target then
+          local pick = providers.pick_coingecko_candidate(providers.parse_coingecko_candidates(decoded), canonical.base)
+          if not pick then
+            primary_probe_offset = primary_probe_offset + 1
+            return
+          end
+          coingecko_id_cache[providers.normalize_symbol(canonical.base)] = pick
+          primary_probe_in_flight = true
+          request(providers.quote_url(static.source, static.market_type, pick), pick)
+          return
+        end
+        local parsed = providers.parse_quote(static.source, decoded, target)
+        if valid_quote(parsed) then
+          source_failed_at[static.source], fallback_cycle_cooldown_until = nil, 0
+          switch_active_source(static.source, "")
+          set_quote_success(canonical, parsed)
+          pending_quotes = true
+        end
+      end)
+      if not handled then noctalia.log("market-watch: probe interrupted: " .. tostring(err)) end
+    end)
+  end
+  if static.source == "coingecko" and (canonical.provider ~= static.source or canonical.status == "unresolved") then
+    request(providers.coingecko_search_url(canonical.base), nil)
+  else
+    local target = fetch_instrument_for(canonical, static.source, static.market_type)
+    request(providers.quote_url(static.source, static.market_type, target), target)
+  end
+end
+
 local function start_quote_request(instrument, job_generation)
-  local url = providers.quote_url(static.source, instrument.market_type, instrument)
+  local target = fetch_instrument_for(instrument, active_source, active_market_type)
+  if not target then return end
+  local url = providers.quote_url(active_source, active_market_type, target)
   if url == "" then
     set_quote_failure(instrument, "unsupported", "provider cannot build a quote request")
     return
   end
 
-  in_flight[instrument.id] = job_generation
+  local token = {}
+  in_flight[instrument.id] = token
   in_flight_at[instrument.id] = noctalia.nowMs()
   set_quote_loading(instrument)
 
   local done = false
   local function finish(ok, body, reason)
-    if done then
-      return
-    end
+    if done or in_flight[instrument.id] ~= token then return end
     done = true
 
     if job_generation == generation then
@@ -1112,22 +1365,22 @@ local function start_quote_request(instrument, job_generation)
           if reason == "too-large" or reason == "truncated" then
             message = noctalia.tr("panel.response_too_large")
           end
-          set_quote_failure(instrument, "network-error", message)
+          source_failure(instrument, "network-error", message)
         else
           local decoded = decode_body(body)
+          local kind = providers.classify_error(active_source, decoded)
           if decoded == nil then
-            set_quote_failure(instrument, "parse-error", noctalia.tr("panel.bad_response"))
-          elseif providers.parse_error(static.source, decoded) then
-            -- An explicit provider error means this symbol is not tradable here:
-            -- stop retrying it and label the row, exactly like v4's unresolved path.
-            noctalia.log("market-watch: " .. instrument.id .. " is not available from " .. static.source)
-            mark_unavailable(instrument)
+            source_failure(instrument, "parse-error")
+          elseif kind == "source" then
+            source_failure(instrument, "provider-error")
+          elseif kind == "unavailable" then
+            mark_unavailable_for_active(instrument, target)
           else
-            local parsed = providers.parse_quote(static.source, decoded, instrument)
+            local parsed = providers.parse_quote(active_source, decoded, target)
             if valid_quote(parsed) then
               set_quote_success(instrument, parsed)
             else
-              set_quote_failure(instrument, "invalid-response", noctalia.tr("panel.bad_response"))
+              source_failure(instrument, "invalid-response")
             end
           end
         end
@@ -1139,7 +1392,7 @@ local function start_quote_request(instrument, job_generation)
       end
     end
 
-    if in_flight[instrument.id] == job_generation then
+    if in_flight[instrument.id] == token then
       in_flight[instrument.id] = nil
       in_flight_at[instrument.id] = nil
     end
@@ -1155,7 +1408,7 @@ local function start_quote_request(instrument, job_generation)
   -- retries at once instead of waiting out IN_FLIGHT_TIMEOUT_MS.
   local started, start_failure = pcall(api_get, url, QUOTE_MAX_BYTES, finish)
   if not started then
-    if in_flight[instrument.id] == job_generation then
+    if in_flight[instrument.id] == token then
       in_flight[instrument.id] = nil
       in_flight_at[instrument.id] = nil
     end
@@ -1196,7 +1449,7 @@ pump_queue = function()
       end
       if job.generation == generation then
         local instrument = instruments[job.id] or instrument_for(job.id)
-        if instrument ~= nil and instrument.status ~= "unresolved" then
+        if instrument ~= nil and available(instrument) then
           start_quote_request(instrument, job.generation)
         end
       end
@@ -1209,7 +1462,7 @@ pump_queue = function()
   end
 end
 
-local function fetch_quote(reference, force)
+fetch_quote = function(reference, force)
   if health.error_code ~= "" then
     return
   end
@@ -1221,7 +1474,7 @@ local function fetch_quote(reference, force)
   end
   local id = instrument.id
 
-  if instrument.status == "unresolved" then
+  if not available(instrument) then
     if force ~= true then
       local unresolved = status[id]
       if unresolved == nil or unresolved.error_code ~= "unavailable" then
@@ -1230,8 +1483,12 @@ local function fetch_quote(reference, force)
       return
     end
     -- An explicit user refresh re-tests an unavailable instrument once.
-    instrument.status = "constructed"
-    register_instrument(instrument)
+    if active_source == static.source then
+      instrument.status = "constructed"
+      if not temporary_watches[id] then register_instrument(instrument) end
+    else
+      active_instruments[id] = nil
+    end
   end
 
   local state = status[id]
@@ -1241,7 +1498,7 @@ local function fetch_quote(reference, force)
   if queued[id] == generation then
     return
   end
-  if in_flight[id] == generation then
+  if in_flight[id] then
     -- A callback can be lost: the shell aborts one that blows its CPU budget, and a curl
     -- that is killed never reports back. The slot is treated as gone after the timeout so
     -- a lost answer cannot pin the instrument out of every later cycle (a manual refresh
@@ -1253,6 +1510,9 @@ local function fetch_quote(reference, force)
     noctalia.log("market-watch: dropping the stale request for " .. id)
     in_flight[id] = nil
     in_flight_at[id] = nil
+    local gen = generation
+    source_failure(instrument, "network-error", "timeout")
+    if gen ~= generation then return end
   end
 
   table.insert(queue, { id = id, generation = generation })
@@ -1264,7 +1524,9 @@ refresh_market_data = function(force)
   if #runtime.watch_list == 0 then
     busy = false
   end
+  local gen = generation
   for _, reference in ipairs(runtime.watch_list) do
+    if gen ~= generation then break end
     fetch_quote(reference, force == true)
   end
   -- Flushed by update(): a cycle runs inside the heartbeat, and a full publish here was
@@ -1533,22 +1795,31 @@ end
 
 -- ── Search ──────────────────────────────────────────────────────────────────
 
+local function search_source()
+  if static.source == "coingecko" then return active_source end
+  return static.source
+end
+
+local function search_market()
+  return store.effective_market_type(search_source(), static.raw_market_type)
+end
+
 local function search_cache_key(query)
-  return static.source .. "|" .. static.market_type .. "|" .. string.lower(store.trim(query))
+  return search_source() .. "|" .. search_market() .. "|" .. string.lower(store.trim(query))
 end
 
 -- The one candidate that needs no network call: the constructed instrument for the
 -- typed symbol, which is exactly what v4's catalogue resolution produced.
 local function local_candidates(query)
   local results = {}
-  if static.source == "coingecko" then
+  if search_source() == "coingecko" then
     return results
   end
   local base = providers.normalize_symbol(query)
   if base == "" then
     return results
   end
-  local instrument = providers.construct_instrument(static.source, static.market_type, base, "")
+  local instrument = providers.construct_instrument(search_source(), search_market(), base, "")
   if instrument ~= nil then
     table.insert(results, instrument)
   end
@@ -1613,6 +1884,10 @@ run_search = function(query, done)
   end
 
   local function finish()
+    if key ~= search_cache_key(query) then
+      if done then done() end
+      return
+    end
     search_cache[key] = { results = results, at = noctalia.nowMs() }
     trim_search_cache()
     publish_search(query, results, false)
@@ -1621,7 +1896,7 @@ run_search = function(query, done)
     end
   end
 
-  if static.source == "coingecko" then
+  if search_source() == "coingecko" then
     api_get(providers.coingecko_search_url(query), API_MAX_BYTES, function(ok, body)
       if ok then
         local decoded = decode_body(body)
@@ -1641,7 +1916,7 @@ run_search = function(query, done)
     if ok then
       local decoded = decode_body(body)
       if decoded ~= nil then
-        merge(providers.parse_trading_view_candidates(decoded, static.source, static.market_type))
+        merge(providers.parse_trading_view_candidates(decoded, search_source(), search_market()))
       end
     end
     finish()
@@ -1735,6 +2010,7 @@ local function rewrite_watch_reference(from, to)
 end
 
 resolve_coingecko = function(reference, done)
+  local gen = generation
   local query = providers.normalize_symbol(reference)
   local url = providers.coingecko_search_url(query)
   if url == "" then
@@ -1743,15 +2019,16 @@ resolve_coingecko = function(reference, done)
   end
 
   api_get(url, API_MAX_BYTES, function(ok, body)
-    local candidates = {}
-    if ok then
-      local decoded = decode_body(body)
-      if decoded ~= nil then
-        candidates = providers.parse_coingecko_candidates(decoded)
-      end
+    if gen ~= generation or not store.includes(runtime.watch_list, reference) then
+      done()
+      return
     end
-
-    local pick = providers.pick_coingecko_candidate(candidates, reference)
+    local pick, failure = coingecko_lookup(ok, body, reference)
+    if failure then
+      done()
+      source_failure(temporary_watch(reference, query), failure)
+      return
+    end
     if pick == nil then
       -- Keep the entry visible but flagged, exactly like v4's unresolved rows.
       local placeholder = providers.create_instrument(
@@ -1819,6 +2096,9 @@ local function add_watch(reference)
   end
 
   local instrument = instrument_for(text)
+  if static.source == "coingecko" and active_source ~= static.source and instrument and instrument.provider == active_source then
+    instrument = temporary_watch(providers.normalize_symbol(instrument.base), instrument.base)
+  end
   local id = instrument ~= nil and instrument.id or text
   if store.includes(runtime.watch_list, id) then
     return
@@ -1838,11 +2118,15 @@ local function add_watch(reference)
   end
 
   -- Ask the provider whether it really lists this symbol before polling it.
-  verify_instrument(instrument, function(available)
+  local target = fetch_instrument_for(instrument, active_source, active_market_type)
+  if not target then return end
+  local gen = generation
+  verify_instrument(target, function(available)
+    if gen ~= generation then return end
     if available then
       fetch_quote(instrument.id, true)
     else
-      mark_unavailable(instrument)
+      mark_unavailable_for_active(instrument, target)
     end
     publish()
   end)
@@ -1874,6 +2158,8 @@ local function remove_watch(id, index)
   end
   for id in pairs(removed_ids) do
     runtime.price_alerts[id] = nil
+    temporary_watches[id], active_instruments[id], pending_backup_cg[id] = nil, nil, nil
+    in_flight[id], in_flight_at[id] = nil, nil
   end
   local kept = {}
   for _, instrument_id in ipairs(runtime.rapid_alert.instrument_ids) do
@@ -2206,7 +2492,12 @@ local function force_refresh()
   for _, state in pairs(status) do
     state.next_retry_at = 0
   end
-  refresh_market_data(true)
+  source_failed_at, fallback_cycle_cooldown_until = {}, 0
+  if active_source ~= static.source then
+    switch_active_source(static.source, "")
+  else
+    refresh_market_data(true)
+  end
 end
 
 local function handle_command(command)
@@ -2391,13 +2682,16 @@ function onConfigChanged()
   local previous = static
   static = read_static()
 
-  local provider_changed = previous.source ~= static.source or previous.market_type ~= static.market_type
+  local provider_changed = previous.source ~= static.source or previous.raw_market_type ~= static.raw_market_type
   local proxy_changed = previous.proxy_url ~= static.proxy_url
 
   -- Both change how the network is reached: forget past logo failures.
   if proxy_changed or provider_changed then
     logo_failures = {}
-    clear_history()
+  end
+  if proxy_changed or provider_changed or previous.auto_failover ~= static.auto_failover
+    or previous.backup_data_source ~= static.backup_data_source then
+    source_failed_at, fallback_cycle_cooldown_until = {}, 0
   end
 
   -- Re-tune the cycle; the heartbeat itself never changes.
@@ -2405,21 +2699,17 @@ function onConfigChanged()
   next_cycle_at = 0
 
   if provider_changed then
+    reset_source(static.source, "")
+    coingecko_id_cache, temporary_watches, primary_probe_offset = {}, {}, 0
     rebind_watch_list()
     carousel_reset_timer()
     prune_instruments()
     quotes = {}
     status = {}
-    queue = {}
-    queued = {}
-    in_flight = {}
-    in_flight_at = {}
-    generation = generation + 1
     price_alert_states = {}
     rapid_history = {}
     rapid_states = {}
     pending_resolutions = {}
-    search_cache = {}
     pending_search = nil
     busy = true
     publish()
@@ -2427,7 +2717,15 @@ function onConfigChanged()
     return
   end
 
-  -- Only the interval, the proxy or the colours changed.
+  if active_source ~= static.source and (proxy_changed or not static.auto_failover) then
+    switch_active_source(static.source, "")
+    return
+  elseif proxy_changed then
+    for _, state in pairs(status) do
+      state.next_retry_at = 0
+    end
+    reset_source(static.source, "")
+  end
   pending_bar = true
   refresh_market_data(false)
 end
@@ -2495,7 +2793,7 @@ function update()
   end
 
   -- CoinGecko resolutions, one in flight at a time.
-  if not resolution_in_flight then
+  if active_source == static.source and not resolution_in_flight then
     for reference in pairs(pending_resolutions) do
       pending_resolutions[reference] = nil
       resolution_in_flight = true
@@ -2510,10 +2808,9 @@ function update()
 
   -- CoinGecko's free tier is rate limited, so its floor is 10 s; every other
   -- provider can refresh as fast as the user asked (v4's Timer interval).
-  local interval_ms = math.max(
-    static.refresh_interval * 1000,
-    static.source == "coingecko" and 10000 or 1000
-  )
+  probe_primary(now)
+  resolve_backup()
+  local interval_ms = refresh_delay()
 
   if not cycle_armed or now >= next_cycle_at then
     cycle_armed = true

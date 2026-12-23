@@ -224,6 +224,8 @@ local function display_signature()
     tostring(health and health.error or ""),
     tostring(config and config.refresh_interval),
     tostring(config and config.source),
+    tostring(config and config.using_fallback),
+    tostring(config and config.primary_source),
     tostring(config and config.market_type),
     tostring(config and config.red_rises),
     tostring(config and config.chart_type),
@@ -574,10 +576,19 @@ render = function()
     and ui.image({ path = asset_logo, width = 20, height = 20, radius = 10, fit = "contain" })
     or ui.glyph({ name = "chart-line", size = 18, color = "primary" })
 
+  local footer_source = noctalia.tr("data_source." .. tostring(config and config.source or "huobi"))
+  if config and config.using_fallback then
+    footer_source = noctalia.tr("panel.fallback_footer", {
+      source = footer_source, primary = noctalia.tr("data_source." .. tostring(config.primary_source)),
+    })
+  end
   local subtitle_text
   if selected_id ~= nil then
     local src = noctalia.tr("data_source." .. tostring(config ~= nil and config.source or "huobi"))
     local mkt = config ~= nil and config.market_type == "perpetual" and noctalia.tr("market_type.perpetual") or noctalia.tr("market_type.spot")
+    if config and config.using_fallback then
+      src = noctalia.tr("panel.fallback_short", { source = src })
+    end
     subtitle_text = src .. " · " .. mkt .. " · " .. noctalia.tr("history.title")
   else
     subtitle_text = noctalia.tr("panel.refresh")
@@ -660,7 +671,7 @@ render = function()
     key = "footer",
     text = noctalia.tr("panel.data_from")
       .. ": "
-      .. noctalia.tr("data_source." .. tostring(config ~= nil and config.source or "huobi"))
+      .. footer_source
       .. (selected_id ~= nil and (" · " .. noctalia.tr("market_type." .. tostring(config.market_type))) or ""),
     fontSize = 11,
     color = "on_surface_variant",

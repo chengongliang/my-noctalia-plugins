@@ -1,5 +1,6 @@
 {
   "data_source": {
+    "auto": "Auto (all others)",
     "binance": "Binance",
     "coingecko": "CoinGecko",
     "huobi": "Huobi",
@@ -18,6 +19,8 @@
     "rapid_fall": "{symbol} fell {change} in {window} minutes"
   },
   "panel": {
+    "fallback_footer": "{source} (Backup · Primary: {primary})",
+    "fallback_short": "{source} (Backup)",
     "change": "Change",
     "close": "Close",
     "coin": "Asset",
@@ -38,6 +41,10 @@
     "curl_missing": "curl is not installed"
   },
   "settings": {
+    "auto_failover": "Auto-switch backup data source",
+    "auto_failover_desc": "Automatically switch to a backup data source when the active source fails to refresh",
+    "backup_data_source": "Preferred backup data source",
+    "backup_data_source_desc": "Backup data source to try first during failover; remaining sources are tried if it also fails",
     "tab_assets": "Assets",
     "tab_display": "Display",
     "tab_alerts": "Alerts",

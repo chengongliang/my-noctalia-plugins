@@ -41,6 +41,14 @@ payload = store.parse_imported(encode({ chart_type = "not-a-chart" }))
 check(payload.chart_type == nil and store.apply_imported(runtime, payload).chart_type == "candle", "invalid import keeps choice")
 check(store.apply_imported(runtime, { chart_type = {} }).chart_type == "candle", "unvalidated import cannot inject a chart type")
 
+check(store.export_config(runtime, { auto_failover = false, backup_data_source = "okx" }), "export settings")
+exported = encoded[files[store.config_path()]]
+check(exported.auto_failover == false and exported.backup_data_source == "okx", "export includes backup settings")
+for _, input in ipairs({ exported, { autoFailover = true, backupDataSource = "binance" } }) do
+  payload = store.parse_imported(encode(input))
+  check(store.includes(payload.ignored, "auto_failover") and store.includes(payload.ignored, "backup_data_source"), "host owns failover")
+end
+
 local tree, commands = nil, {}
 local state = { ["market.config"] = store.default_runtime(), ["market.watch"] = {} }
 host.nowMs = function() return 1700000000000 end

@@ -476,3 +476,24 @@ if failures > 0 then
 end
 
 print("providers: on-demand symbol construction + verification + CoinGecko/TradingView search + formatting passed")
+
+assert(table.concat(providers.fallback_sources("binance", "auto", "perpetual"), ",") == "huobi,okx,coingecko")
+assert(table.concat(providers.fallback_sources("huobi", "coingecko"), ",") == "coingecko,binance,okx")
+for _, preferred in ipairs({ "okx", "invalid" }) do
+  assert(table.concat(providers.fallback_sources("okx", preferred), ",") == "huobi,binance,coingecko")
+end
+for _, case in ipairs({
+  { "huobi", { status = "error", ["err-msg"] = "Busy" }, "source" },
+  { "huobi", { ["err-code"] = "invalid-symbol" }, "unavailable" },
+  { "binance", { code = -1121 }, "unavailable" },
+  { "binance", { code = -1003 }, "source" },
+  { "binance", { code = 0, msg = "Restricted location" }, "source" },
+  { "okx", { code = "51001" }, "unavailable" },
+  { "okx", { code = 50011 }, "source" },
+  { "coingecko", { status = { error_code = 403 } }, "source" },
+  { "coingecko", { error = "rate limit" }, "source" },
+  { "coingecko", { error = "unknown coin" }, "unavailable" },
+}) do
+  assert(providers.classify_error(case[1], case[2]) == case[3])
+  assert(providers.classify_error(case[1], {}) == nil)
+end

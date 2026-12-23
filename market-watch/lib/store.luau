@@ -593,6 +593,8 @@ function Store.export_config(runtime, static)
     rapid_alert = runtime.rapid_alert,
     watch_list_schema_version = Store.SCHEMA_VERSION,
     data_source = static.source,
+    auto_failover = static.auto_failover,
+    backup_data_source = static.backup_data_source,
     market_type = static.market_type,
     proxy_url = static.proxy_url,
     refresh_interval = static.refresh_interval,
@@ -707,6 +709,8 @@ function Store.parse_imported(text)
   -- Read-only values the plugin is not allowed to write. Reported, never applied.
   local read_only = {
     { "data_source", "dataSource" },
+    { "auto_failover", "autoFailover" },
+    { "backup_data_source", "backupDataSource" },
     { "market_type", "marketType" },
     { "proxy_url", "proxyUrl" },
     { "refresh_interval", "refreshInterval" },

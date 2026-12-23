@@ -27,7 +27,7 @@ tags = ["panel", "launcher", "utility", "ai"]
 [[plugin]]
 id = "chengongliang/market-watch"
 name = "Market Watch"
-version = "2.2.1"
+version = "2.3.0"
 updated_at = 1795141886
 added_at = 1791776036
 author = "chengongliang"

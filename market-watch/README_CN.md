@@ -9,7 +9,7 @@ Market Watch 是一个 Noctalia 插件，可以在状态栏和详情面板中显
 | 项目 | 值 |
 | --- | --- |
 | 清单 id | `chengongliang/market-watch` |
-| 版本 | 2.2.1 |
+| 版本 | 2.3.0 |
 | 插件 API | 29 |
 | 外部依赖 | `curl` |
 
@@ -38,6 +38,10 @@ noctalia msg plugin chengongliang/market-watch:service all toggle-mode
 noctalia msg plugin chengongliang/market-watch:service all toggle-panel
 noctalia msg plugin chengongliang/market-watch:service all status
 ```
+
+## 自动故障转移
+
+默认开启 `auto_failover`。自选资产行情刷新连续失败时，插件会临时切换数据源。`backup_data_source` 可指定首选备用源，自动模式按火币、Binance、OKX、CoinGecko（仅现货）的顺序尝试，跳过主源。自选列表和提醒保留原有 ID。每两分钟探测一次主源，收到有效报价后自动切回。使用 `force-refresh` 命令可立即重试主源。
 
 ## 依赖要求
 
@@ -81,6 +85,8 @@ noctalia msg plugin chengongliang/market-watch:service all status
 | 设置 | 类型 | 默认值 | 作用 |
 | --- | --- | --- | --- |
 | 数据源 | 选择 | `huobi` | 提供标的解析与行情：Huobi、Binance、OKX 或 CoinGecko。 |
+| 自动切换备用数据源（`auto_failover`） | 布尔 | true | 数据源故障时自动切换，每两分钟探测一次主源。 |
+| 首选备用数据源（`backup_data_source`） | 选择 | `auto` | 指定优先尝试的备用源，自动模式按默认顺序尝试。 |
 | 市场类型 | 选择 | `spot` | 现货交易对或 USDT 永续合约；CoinGecko 只支持现货。 |
 | 代理地址 | 字符串 | 空 | 可选 `http://host:port` 或 `socks5://host:port`，会传给每个 `curl` 调用。 |
 | 刷新频率 | 整数，1-60 | 5 | 刷新周期（秒）；CoinGecko 最低为 10 秒。 |

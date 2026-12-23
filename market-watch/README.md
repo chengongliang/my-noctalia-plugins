@@ -11,7 +11,7 @@ price alerts and a rapid rise/fall detector can notify you when something moves.
 | Field | Value |
 | --- | --- |
 | Manifest id | `chengongliang/market-watch` |
-| Version | 2.2.1 |
+| Version | 2.3.0 |
 | Plugin API | 29 |
 | Dependency | `curl` |
 
@@ -44,6 +44,10 @@ noctalia msg plugin chengongliang/market-watch:service all toggle-mode
 noctalia msg plugin chengongliang/market-watch:service all toggle-panel
 noctalia msg plugin chengongliang/market-watch:service all status
 ```
+
+## Automatic failover
+
+With `auto_failover` enabled (default), refresh failures across watched assets trigger a temporary switch. Set `backup_data_source` to try one provider first. Auto tries Huobi, Binance, OKX and CoinGecko (spot only), skipping the primary. The watch list and alerts keep their original IDs. The service probes the primary every two minutes and returns on a valid quote. The `force-refresh` command retries the primary immediately.
 
 ## Requirements
 
@@ -156,6 +160,8 @@ reads them but cannot write them, so they are the *static* half of the configura
 | Setting | Type | Default | Effect |
 | --- | --- | --- | --- |
 | Data source | select | `huobi` | Which exchange or aggregator provides symbol resolution and quotes: Huobi, Binance, OKX or CoinGecko. |
+| Auto-switch backup data source (`auto_failover`) | bool | true | Switch automatically on source failures and probe the primary every two minutes. |
+| Preferred backup data source (`backup_data_source`) | select | `auto` | Choose which backup to try first. Auto uses the default order. |
 | Market type | select | `spot` | Spot pairs or USDT perpetual contracts. CoinGecko is always spot. |
 | Proxy URL | string | empty | Optional `http://host:port` or `socks5://host:port`, passed to every `curl` call. |
 | Refresh interval | int, 1-60 | 5 | Seconds between refresh cycles. CoinGecko is floored at 10 seconds. |

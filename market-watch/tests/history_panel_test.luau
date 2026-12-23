@@ -411,6 +411,18 @@ env.onOpen()
 click(btc)
 assert(commands[#commands].timeframe == "5m", "reopening the panel resets the transient interval to intraday")
 
+labels["panel.fallback_footer"] = "{source} (Backup · Primary: {primary})"
+labels["panel.fallback_short"] = "{source} (Backup)"
+local config = state["market.config"]
+config.primary_source, config.source, config.using_fallback = config.source, "binance", true
+env.update()
+assert(key("table") and text("data_source.binance (Backup · Primary: data_source.huobi)"))
+click(btc)
+assert(text("data_source.binance (Backup)"))
+config.source, config.using_fallback = config.primary_source, false
+env.update()
+assert(key("table") and not text("(Backup"))
+
 state["market.config"].source = "coingecko"
 state["market.config"].history_epoch = state["market.config"].history_epoch + 1
 state["market.watch"] = { { id = "coingecko:spot:bitcoin", symbol = "BTC", available = true } }
